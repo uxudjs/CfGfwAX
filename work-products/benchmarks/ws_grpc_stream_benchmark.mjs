@@ -383,6 +383,13 @@ export function instrumentWorkerMetrics(workerSource) {
 	if (workerSource.includes(WORKER_METRIC_PROBE_KEY)) throw new Error('metric probe key collides with Worker source');
 	const metric = `globalThis.${WORKER_METRIC_PROBE_KEY}`;
 	const points = [
+		...(workerSource.includes('async function 转发GRPC帧(') ? [
+		{ id: 'grpc-frame-body-allocation', search: 'if (!frame) frame = new Uint8Array(frameLength);', replacement: `if (!frame) frame = ${metric}.allocate(new Uint8Array(frameLength));` },
+		{ id: 'grpc-frame-body-copy', search: 'frame.set(bytes.subarray(offset, offset + count), frameBytes);', replacement: `${metric}.copy(bytes.subarray(offset, offset + count)); frame.set(bytes.subarray(offset, offset + count), frameBytes);` },
+		{ id: 'grpc-frame-allocation', search: 'const frame = new Uint8Array(6 + lenBytes.length + chunk.byteLength);', replacement: `const frame = ${metric}.allocate(new Uint8Array(6 + lenBytes.length + chunk.byteLength));` },
+		{ id: 'grpc-frame-length-copy', search: 'frame.set(lenBytes, 6);', replacement: `${metric}.copy(lenBytes); frame.set(lenBytes, 6);` },
+		{ id: 'grpc-frame-payload-copy', search: 'frame.set(chunk, 6 + lenBytes.length);', replacement: `${metric}.copy(chunk); frame.set(chunk, 6 + lenBytes.length);` },
+		] : [
 		{ id: 'grpc-pending-allocation', search: 'const merged = new Uint8Array(pending.length + 当前块.length);', replacement: `const merged = ${metric}.allocate(new Uint8Array(pending.length + 当前块.length));` },
 		{ id: 'grpc-pending-copy', search: 'merged.set(pending, 0);', replacement: `${metric}.copy(pending); merged.set(pending, 0);` },
 		{ id: 'grpc-current-copy', search: 'merged.set(当前块, pending.length);', replacement: `${metric}.copy(当前块); merged.set(当前块, pending.length);` },
@@ -393,6 +400,7 @@ export function instrumentWorkerMetrics(workerSource) {
 		{ id: 'grpc-frame-payload-copy', search: 'frame.set(chunk, 6 + lenBytes.length);', replacement: `${metric}.copy(chunk); frame.set(chunk, 6 + lenBytes.length);` },
 		{ id: 'grpc-output-allocation', search: 'const out = new Uint8Array(队列字节数);', replacement: `const out = ${metric}.allocate(new Uint8Array(队列字节数));` },
 		{ id: 'grpc-output-copy', search: 'out.set(item, offset);', replacement: `${metric}.copy(item); out.set(item, offset);` },
+		]),
 		{ id: 'uplink-bundle-allocation', search: 'const output = (bundleBuffer ||= new Uint8Array(上行合包目标字节));', replacement: `const output = (bundleBuffer ||= ${metric}.allocate(new Uint8Array(上行合包目标字节)));` },
 		{ id: 'uplink-bundle-first-copy', search: 'output.set(first.chunk);', replacement: `${metric}.copy(first.chunk); output.set(first.chunk);` },
 		{ id: 'uplink-bundle-next-copy', search: 'output.set(next.chunk, offset);', replacement: `${metric}.copy(next.chunk); output.set(next.chunk, offset);` },
@@ -401,14 +409,14 @@ export function instrumentWorkerMetrics(workerSource) {
 		{ id: 'grain-header-copy', search: 'merged.set(header, 0);', replacement: `${metric}.copy(header); merged.set(header, 0);`, expected: 2, firstOnly: true },
 		{ id: 'grain-header-payload-copy', search: 'merged.set(chunk, header.length);', replacement: `${metric}.copy(chunk); merged.set(chunk, header.length);`, expected: 2, firstOnly: true },
 		{ id: 'grain-payload-copy', search: 'pendingBuffer.set(chunk.subarray(offset, offset + copyBytes), pendingBytes);', replacement: `${metric}.copy(chunk.subarray(offset, offset + copyBytes)); pendingBuffer.set(chunk.subarray(offset, offset + copyBytes), pendingBytes);` },
-		{ id: 'response-header-allocation', search: 'const respHeader = new Uint8Array([version, 0]);', replacement: `const respHeader = ${metric}.allocate(new Uint8Array([version, 0]));`, expected: 2 },
+		{ id: 'response-header-allocation', search: 'const respHeader = new Uint8Array([version, 0]);', replacement: `const respHeader = ${metric}.allocate(new Uint8Array([version, 0]));`, expected: workerSource.includes('async function 转发GRPC帧(') ? 1 : 2 },
 		{ id: 'tcp-write', search: 'await writer.write(item.chunk);', replacement: `${metric}.write(); await writer.write(item.chunk);`, expected: 2 },
 		{ id: 'ws-send', search: 'const sendResult = webSocket.send(payload);', replacement: `${metric}.send(); const sendResult = webSocket.send(payload);` },
-		{ id: 'grpc-send', search: 'controller.enqueue(out);', replacement: `${metric}.send(); controller.enqueue(out);` },
+		...(workerSource.includes('async function 转发GRPC帧(') ? [{ id: 'bounded-send', search: 'controller.enqueue(chunk);', replacement: `${metric}.send(); controller.enqueue(chunk); ${metric}.queue(下行队列最大字节 - controller.desiredSize);` }] : [{ id: 'grpc-send', search: 'controller.enqueue(out);', replacement: `${metric}.send(); controller.enqueue(out);` }]),
 		{ id: 'uplink-queued-bytes', search: 'queuedBytes += chunk.byteLength;', replacement: `queuedBytes += chunk.byteLength; ${metric}.queue(currentBytes());` },
 		{ id: 'uplink-drain-active-bytes', search: 'activeBytes = item.chunk.byteLength;', replacement: `activeBytes = item.chunk.byteLength; ${metric}.queue(currentBytes());` },
 		{ id: 'uplink-direct-active-bytes', search: 'activeBytes = chunk.byteLength;', replacement: `activeBytes = chunk.byteLength; ${metric}.queue(currentBytes());` },
-		{ id: 'grpc-queued-bytes', search: '队列字节数 += frame.byteLength;', replacement: `队列字节数 += frame.byteLength; ${metric}.queue(队列字节数);` },
+		...(workerSource.includes('async function 转发GRPC帧(') ? [] : [{ id: 'grpc-queued-bytes', search: '队列字节数 += frame.byteLength;', replacement: `队列字节数 += frame.byteLength; ${metric}.queue(队列字节数);` }]),
 		{ id: 'grain-queued-bytes', search: 'pendingBytes += copyBytes;', replacement: `pendingBytes += copyBytes; ${metric}.queue(pendingBytes);` },
 	];
 	return points.reduce(replaceMetricPoint, workerSource);
@@ -493,6 +501,13 @@ function createSocket(fixture, profile, uploadChunks) {
 			uploaded.push(bytes.slice());
 			uploadedBytes += bytes.byteLength;
 			if (uploadedBytes >= expectedUploadBytes) uploadDone.resolve();
+		},
+		close() {
+			if (profile.direction === 'upload' && !readableClosed && readableController) {
+				readableClosed = true;
+				readableController.close();
+				downlinkDone.resolve();
+			}
 		},
 	});
 	return {

@@ -193,7 +193,7 @@ test('真实热路径计量区分 source、复制、分配、写入、发送与�
 test('Worker 计量插桩点源码形状漂移时 fail-closed', async () => {
 	const workerSource = await readFile(new URL('../../_worker.js', import.meta.url), 'utf8');
 	assert.doesNotThrow(() => instrumentWorkerMetrics(workerSource));
-	const drifted = workerSource.replace('pending = pending.slice(frameSize);', 'pending = pending.subarray(frameSize);');
+	const drifted = workerSource.replace('if (!frame) frame = new Uint8Array(frameLength);', 'if (!frame) frame = new Uint8Array(frameLength + 1);');
 	assert.throws(() => instrumentWorkerMetrics(drifted), /metric instrumentation point .* expected/);
 });
 

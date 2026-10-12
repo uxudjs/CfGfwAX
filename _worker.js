@@ -1,4 +1,4 @@
-const Version = '3.0.2';
+const Version = '3.0.3';
 let 缓存SOCKS5白名单 = null, 调试日志打印 = false;
 let SOCKS5白名单 = ['*tapecontent.net', '*cloudatacdn.com', '*loadshare.org', '*cdn-centaurus.com', 'scholar.google.com'];
 const Pages静态页面 = 'https://uxudjs.github.io/CGAX-Pages';
@@ -7,6 +7,7 @@ const WS早期数据最大字节 = 8 * 1024, WS早期数据最大头长度 = Mat
 const 上行合包目标字节 = 16 * 1024, 上行队列最大字节 = 16 * 1024 * 1024, 上行队列最大条目 = 4096;
 const 上行背压高水位字节 = 64 * 1024, 上行背压高水位条目 = 64, 上行背压低水位字节 = 16 * 1024, 上行背压低水位条目 = 16;
 const 下行Grain包字节 = 32 * 1024, 下行Grain尾部阈值 = 512, 下行Grain静默毫秒 = 0;
+const 下行队列最大字节 = 64 * 1024, GRPC帧最大字节 = 4 * 1024 * 1024;
 export function 解析连接设置(env = {}, KV连接设置 = {}) {
 	const 读取候选值 = (环境变量名, 配置名) => Object.prototype.hasOwnProperty.call(env, 环境变量名) ? env[环境变量名] : KV连接设置[配置名];
 	const 读取布尔值 = (环境变量名, 配置名, 默认值) => {
@@ -14,16 +15,16 @@ export function 解析连接设置(env = {}, KV连接设置 = {}) {
 		if (候选值 === undefined) return 默认值;
 		return 候选值 === true || ['1', 'true'].includes(String(候选值).toLowerCase());
 	};
-	const 读取正整数 = (环境变量名, 配置名, 默认值, 最小值) => {
+	const 读取正整数 = (环境变量名, 配置名, 默认值, 最小值, 最大值) => {
 		const 候选值 = 读取候选值(环境变量名, 配置名);
 		const 数值 = Number(候选值);
-		return Number.isFinite(数值) ? Math.max(最小值, Math.floor(数值)) : 默认值;
+		return Number.isFinite(数值) ? Math.min(最大值, Math.max(最小值, Math.floor(数值))) : 默认值;
 	};
 	return {
 		预加载竞速拨号: 读取布尔值('PRELOAD_RACE_DIAL', '预加载竞速拨号', false),
-		TCP并发拨号数: 读取正整数('TCP_CONCURRENT_DIAL', 'TCP并发拨号数', 2, 1),
-		反代并发拨号数: 读取正整数('PROXY_CONCURRENT_DIAL', '反代并发拨号数', 1, 1),
-		连接保活间隔毫秒: 读取正整数('KEEPALIVE_INTERVAL', '连接保活间隔毫秒', 30000, 1000)
+		TCP并发拨号数: 读取正整数('TCP_CONCURRENT_DIAL', 'TCP并发拨号数', 2, 1, 6),
+		反代并发拨号数: 读取正整数('PROXY_CONCURRENT_DIAL', '反代并发拨号数', 1, 1, 6),
+		连接保活间隔毫秒: 读取正整数('KEEPALIVE_INTERVAL', '连接保活间隔毫秒', 30000, 1000, 2147483647)
 	};
 }
 
@@ -65,6 +66,7 @@ export default {
 			请求URL文本 = 请求URL主体部分.replace(/%3f/i, '?') + 请求URL锚点部分;
 		}
 		const url = new URL(请求URL文本);
+		try { decodeURIComponent(url.pathname); } catch (error) { return new Response('Invalid path encoding', { status: 400 }); }
 		const UA = request.headers.get('User-Agent') || 'null';
 		const upgradeHeader = (request.headers.get('Upgrade') || '').toLowerCase(), contentType = (request.headers.get('content-type') || '').toLowerCase();
 		const 管理员密码 = env.ADMIN || env.admin || env.PASSWORD || env.password || env.pswd || env.TOKEN || env.KEY || env.UUID || env.uuid;
@@ -561,8 +563,7 @@ export default {
 			const 内容类型 = 反代响应.headers.get('content-type') || '';
 			// 只处理文本类型的响应
 			if (/text|javascript|json|xml/.test(内容类型)) {
-				const 响应内容 = (await 反代响应.text()).replaceAll(反代URL.host, url.host);
-				return new Response(响应内容, { status: 反代响应.status, headers: { ...Object.fromEntries(反代响应.headers), 'Cache-Control': 'no-store' } });
+				return 替换响应域名(反代响应, 反代URL.host, url.host);
 			}
 			return 反代响应;
 		} catch (error) { }
@@ -570,6 +571,118 @@ export default {
 	}
 };
 ///////////////////////////////////////////////////////////////////////XHTTP传输数据///////////////////////////////////////////////
+// 只在消费者拉取后恢复发送，关闭时唤醒所有背压等待者。
+function 创建有界下行流(关闭连接 = () => { }) {
+	let controller, 已关闭 = false;
+	const 等待者 = new Set();
+	const 关闭监听 = new Set();
+	const 唤醒 = () => { for (const resolve of 等待者) resolve(); 等待者.clear(); };
+	const bridge = {
+		readyState: WebSocket.OPEN,
+		get 可发送() { return !已关闭 && controller.desiredSize > 0; },
+		监听关闭(callback) { 关闭监听.add(callback); return () => 关闭监听.delete(callback); },
+		async send(data) {
+			const bytes = 数据转Uint8Array(data);
+			for (let offset = 0; offset < bytes.byteLength; offset += 下行队列最大字节) {
+				const chunk = bytes.subarray(offset, Math.min(offset + 下行队列最大字节, bytes.byteLength));
+				while (!已关闭 && controller.desiredSize < chunk.byteLength) {
+					await new Promise(resolve => 等待者.add(resolve));
+				}
+				if (已关闭) throw new Error('downlink closed');
+				controller.enqueue(chunk);
+			}
+		},
+		close() {
+			if (已关闭) return;
+			已关闭 = true;
+			this.readyState = WebSocket.CLOSED;
+			唤醒();
+			for (const callback of 关闭监听) { try { callback() } catch (e) { } }
+			关闭监听.clear();
+			try { controller.close() } catch (e) { }
+			关闭连接();
+		},
+	};
+	const readable = new ReadableStream({
+		start(value) { controller = value; },
+		pull() { 唤醒(); },
+		cancel() { bridge.close(); },
+	}, { highWaterMark: 下行队列最大字节, size: chunk => chunk.byteLength });
+	return { readable, bridge };
+}
+
+function 解码GRPC载荷(payload) {
+	if (!payload.byteLength || payload[0] !== 0x0a) return payload;
+	let length = 0, offset = 1;
+	for (let index = 0; index < 5; index++) {
+		if (offset >= payload.byteLength) throw new Error('Truncated protobuf length');
+		const byte = payload[offset++];
+		if (index === 4 && byte > 15) throw new Error('Invalid protobuf length');
+		length += (byte & 127) * 2 ** (index * 7);
+		if (!(byte & 128)) {
+			if (length !== payload.byteLength - offset) throw new Error('Protobuf length mismatch');
+			return payload.subarray(offset);
+		}
+	}
+	throw new Error('Invalid protobuf length');
+}
+
+async function 转发GRPC帧(reader, 处理载荷) {
+	const header = new Uint8Array(5);
+	let headerBytes = 0, frameBytes = 0, frameLength = 0, frame = null;
+	while (true) {
+		const { done, value } = await reader.read();
+		if (done) {
+			if (headerBytes || frameBytes) throw new Error('Truncated gRPC frame');
+			return;
+		}
+		const bytes = 数据转Uint8Array(value);
+		let offset = 0, emptyFrames = 0;
+		while (offset < bytes.byteLength) {
+			if (headerBytes < 5) {
+				const count = Math.min(5 - headerBytes, bytes.byteLength - offset);
+				header.set(bytes.subarray(offset, offset + count), headerBytes);
+				headerBytes += count;
+				offset += count;
+				if (headerBytes < 5) continue;
+				frameLength = new DataView(header.buffer).getUint32(1);
+				if (header[0] !== 0 || frameLength > GRPC帧最大字节) throw new Error('Invalid gRPC frame');
+				if (!frameLength) {
+					if (++emptyFrames > 1024) throw new Error('Too many empty gRPC frames');
+					headerBytes = 0;
+					continue;
+				}
+			}
+			const count = Math.min(frameLength - frameBytes, bytes.byteLength - offset);
+			if (!frameBytes && count === frameLength) {
+				frame = bytes.subarray(offset, offset + count);
+			} else {
+				if (!frame) frame = new Uint8Array(frameLength);
+				frame.set(bytes.subarray(offset, offset + count), frameBytes);
+			}
+			offset += count;
+			frameBytes += count;
+			if (frameBytes === frameLength) {
+				await 处理载荷(解码GRPC载荷(frame));
+				headerBytes = frameBytes = 0;
+				frame = null;
+			}
+		}
+	}
+}
+
+function 编码GRPC帧(data) {
+	const chunk = 数据转Uint8Array(data), lenBytes = [];
+	let remaining = chunk.byteLength;
+	do { lenBytes.push((remaining & 127) | (remaining > 127 ? 128 : 0)); remaining >>>= 7; } while (remaining);
+	const frame = new Uint8Array(6 + lenBytes.length + chunk.byteLength);
+	new DataView(frame.buffer).setUint32(1, frame.byteLength - 5);
+	frame[5] = 0x0a;
+	frame.set(lenBytes, 6);
+	frame.set(chunk, 6 + lenBytes.length);
+	return frame;
+}
+
 async function 转发XHTTP上行请求体(reader, 写入远端) {
 	while (true) {
 		const { done, value } = await reader.read();
@@ -584,16 +697,21 @@ async function 转发XHTTP上行请求体(reader, 写入远端) {
 async function 处理XHTTP请求(request, yourUUID, 反代上下文 = {}) {
 	if (!request.body) return new Response('Bad Request', { status: 400 });
 	const reader = request.body.getReader();
-	const 首包 = await 读取XHTTP首包(reader, yourUUID);
+	let 首包;
+	try { 首包 = await 读取XHTTP首包(reader, yourUUID); }
+	catch (error) { try { await reader.cancel(error) } catch (e) { } }
 	if (!首包) {
+		try { await reader.cancel() } catch (e) { }
 		try { reader.releaseLock() } catch (e) { }
 		return new Response('Invalid request', { status: 400 });
 	}
 	if (isSpeedTestSite(首包.hostname)) {
+		try { await reader.cancel() } catch (e) { }
 		try { reader.releaseLock() } catch (e) { }
 		return new Response('Forbidden', { status: 403 });
 	}
 	if (首包.isUDP && 首包.port !== 53) {
+		try { await reader.cancel() } catch (e) { }
 		try { reader.releaseLock() } catch (e) { }
 		return new Response('UDP is not supported', { status: 400 });
 	}
@@ -626,104 +744,80 @@ async function 处理XHTTP请求(request, yourUUID, 反代上下文 = {}) {
 		return 远端写入器;
 	};
 
-	let XHTTP上行写入队列 = null;
-	return new Response(new ReadableStream({
-		async start(controller) {
-			let 已关闭 = false;
-			let udpRespHeader = 首包.respHeader;
-			const xhttpBridge = {
-				readyState: WebSocket.OPEN,
-				send(data) {
-					if (已关闭) return;
-					try {
-						const chunk = data instanceof Uint8Array
-							? data
-							: data instanceof ArrayBuffer
-								? new Uint8Array(data)
-								: ArrayBuffer.isView(data)
-									? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-									: new Uint8Array(data);
-						controller.enqueue(chunk);
-					} catch (e) {
-						已关闭 = true;
-						this.readyState = WebSocket.CLOSED;
-					}
+	let XHTTP上行写入队列 = null, 已清理 = false;
+	const { readable, bridge: xhttpBridge } = 创建有界下行流(() => {
+		if (已清理) return;
+		已清理 = true;
+		XHTTP上行写入队列?.清空();
+		reader.cancel().catch(() => { });
+		try { remoteConnWrapper.socket?.close() } catch (e) { }
+		释放远端写入器();
+	});
+	void (async () => {
+		let udpRespHeader = 首包.respHeader;
+
+		const 上行写入队列 = XHTTP上行写入队列 = 创建上行写入队列({
+			获取写入器: 获取远端写入器,
+			释放写入器: 释放远端写入器,
+			重试连接: async () => {
+				if (typeof remoteConnWrapper.retryConnect !== 'function') throw new Error('retry unavailable');
+				await remoteConnWrapper.retryConnect();
+			},
+				关闭连接: error => {
+					reader.cancel(error).catch(() => { });
+					try { remoteConnWrapper.socket?.close() } catch (e) { }
+					closeSocketQuietly(xhttpBridge);
 				},
-				close() {
-					if (已关闭) return;
-					已关闭 = true;
-					this.readyState = WebSocket.CLOSED;
-					try { controller.close() } catch (e) { }
+				名称: 'XHTTP上行'
+			});
+
+			const 写入远端 = (payload, allowRetry = true) => {
+				if ((payload?.byteLength || 0) >= 上行背压高水位字节) {
+					return 上行写入队列.直接写入并等待(payload, allowRetry);
 				}
+				if (!上行写入队列.写入(payload, allowRetry)) return false;
+				if (上行写入队列.达到高水位()) return 上行写入队列.等待低水位().then(() => true);
+				return true;
 			};
 
-			const 上行写入队列 = XHTTP上行写入队列 = 创建上行写入队列({
-				获取写入器: 获取远端写入器,
-				释放写入器: 释放远端写入器,
-				重试连接: async () => {
-					if (typeof remoteConnWrapper.retryConnect !== 'function') throw new Error('retry unavailable');
-					await remoteConnWrapper.retryConnect();
-				},
-					关闭连接: error => {
-						reader.cancel(error).catch(() => { });
-						try { remoteConnWrapper.socket?.close() } catch (e) { }
-						closeSocketQuietly(xhttpBridge);
-					},
-					名称: 'XHTTP上行'
-				});
-
-				const 写入远端 = (payload, allowRetry = true) => {
-					if ((payload?.byteLength || 0) >= 上行背压高水位字节) {
-						return 上行写入队列.直接写入并等待(payload, allowRetry);
-					}
-					if (!上行写入队列.写入(payload, allowRetry)) return false;
-					if (上行写入队列.达到高水位()) return 上行写入队列.等待低水位().then(() => true);
-					return true;
-				};
-
-			try {
-				if (首包.isUDP) {
-					if (首包.rawData?.byteLength) {
-						await forwardataudp(首包.rawData, xhttpBridge, udpRespHeader, request);
-						udpRespHeader = null;
-					}
-				} else {
-					await forwardataTCP(首包.hostname, 首包.port, 首包.rawData, xhttpBridge, 首包.respHeader, remoteConnWrapper, yourUUID, request, 反代上下文, 'xhttp');
+		try {
+			if (首包.isUDP) {
+				if (首包.rawData?.byteLength) {
+					await forwardataudp(首包.rawData, xhttpBridge, udpRespHeader, request);
+					udpRespHeader = null;
 				}
-
-				if (首包.isUDP) {
-					while (true) {
-						const { done, value } = await reader.read();
-						if (done) break;
-						if (!value || value.byteLength === 0) continue;
-						await forwardataudp(value, xhttpBridge, udpRespHeader, request);
-						udpRespHeader = null;
-					}
-				} else {
-					await 转发XHTTP上行请求体(reader, 写入远端);
-					await 上行写入队列.等待空();
-					const writer = 获取远端写入器();
-					if (writer) {
-						try { await writer.close() } catch (e) { }
-					}
-				}
-			} catch (err) {
-				log(`[XHTTP转发] 处理失败: ${err?.message || err}`);
-				try { remoteConnWrapper.socket?.close() } catch (e) { }
-				closeSocketQuietly(xhttpBridge);
-			} finally {
-				上行写入队列.清空();
-				释放远端写入器();
-				try { reader.releaseLock() } catch (e) { }
+			} else {
+				await forwardataTCP(首包.hostname, 首包.port, 首包.rawData, xhttpBridge, 首包.respHeader, remoteConnWrapper, yourUUID, request, 反代上下文, 'xhttp');
 			}
-		},
-		cancel() {
-			XHTTP上行写入队列?.清空();
+
+			if (首包.isUDP) {
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					if (!value || value.byteLength === 0) continue;
+					await forwardataudp(value, xhttpBridge, udpRespHeader, request);
+					udpRespHeader = null;
+				}
+			} else {
+				await 转发XHTTP上行请求体(reader, 写入远端);
+				await 上行写入队列.等待空();
+				const writer = 获取远端写入器();
+				if (writer) {
+					try { await writer.close() } catch (e) { }
+				}
+			}
+			if (首包.isUDP) xhttpBridge.close();
+		} catch (err) {
+			log(`[XHTTP转发] 处理失败: ${err?.message || err}`);
 			try { remoteConnWrapper.socket?.close() } catch (e) { }
+			closeSocketQuietly(xhttpBridge);
+		} finally {
+			上行写入队列.清空();
 			释放远端写入器();
 			try { reader.releaseLock() } catch (e) { }
 		}
-	}), { status: 200, headers: responseHeaders });
+	})();
+	return new Response(readable, { status: 200, headers: responseHeaders });
 }
 
 function 有效数据长度(data) {
@@ -794,15 +888,31 @@ async function 读取XHTTP首包(reader, token) {
 
 	let buffer = new Uint8Array(1024);
 	let offset = 0;
+	const deadline = Date.now() + 10000;
 
 	while (true) {
-		const { value, done } = await reader.read();
+		if (Date.now() >= deadline) throw new Error('XHTTP header timeout');
+		const { value, done } = await withTimeout(reader.read(), Math.max(1, deadline - Date.now()), 'XHTTP header timeout');
 		if (done) {
 			if (offset === 0) return null;
 			break;
 		}
 
-		const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+		const chunk = 数据转Uint8Array(value);
+		if (!offset) {
+			const parsed = 尝试解析魏烈思首包(chunk);
+			if (parsed.状态 === 'ok') return { ...parsed.结果, reader };
+			if (parsed.状态 === 'invalid') return null;
+		}
+		if (offset + chunk.byteLength > 1024) {
+			// 只复制有界首包部分，后续应用数据仍原块传递。
+			const headerBytes = Math.min(chunk.byteLength, 1024 - offset);
+			buffer.set(chunk.subarray(0, headerBytes), offset);
+			const parsed = 尝试解析魏烈思首包(buffer.subarray(0, offset + headerBytes));
+			if (parsed.状态 !== 'ok') return null;
+			parsed.结果.rawData = 拼接字节数据(parsed.结果.rawData, chunk.subarray(headerBytes));
+			return { ...parsed.结果, reader };
+		}
 		if (offset + chunk.byteLength > buffer.byteLength) {
 			const newBuffer = new Uint8Array(Math.max(buffer.byteLength * 2, offset + chunk.byteLength));
 			newBuffer.set(buffer.subarray(0, offset));
@@ -826,236 +936,93 @@ async function 读取XHTTP首包(reader, token) {
 ///////////////////////////////////////////////////////////////////////gRPC传输数据///////////////////////////////////////////////
 async function 处理gRPC请求(request, yourUUID, 反代上下文 = {}) {
 	if (!request.body) return new Response('Bad Request', { status: 400 });
-	const 请求连接设置 = 反代上下文.连接设置 || 解析连接设置();
 	const reader = request.body.getReader();
+	const 请求连接设置 = 反代上下文.连接设置 || 解析连接设置();
 	const remoteConnWrapper = { socket: null, connectingPromise: null, retryConnect: null };
-	let isDnsQuery = false;
-	let 当前写入Socket = null;
-	let 远端写入器 = null;
-	let GRPC上行写入队列 = null;
-	let GRPC保活定时器 = null;
-	//log('[gRPC] 开始处理双向流');
-	const grpcHeaders = new Headers({
-		'Content-Type': 'application/grpc',
-		'grpc-status': '0',
-		'X-Accel-Buffering': 'no',
-		'Cache-Control': 'no-store'
+	let 远端写入器 = null, 当前写入Socket = null, timer = null, 已清理 = false, 已鉴权 = false, isDnsQuery = false;
+	const 首包截止时间 = Date.now() + 10000;
+	const 释放写入器 = () => {
+		try { 远端写入器?.releaseLock() } catch (e) { }
+		远端写入器 = 当前写入Socket = null;
+	};
+	const 关闭连接 = () => {
+		if (已清理) return;
+		已清理 = true;
+		if (timer !== null) clearInterval(timer);
+		上行写入队列.清空();
+		reader.cancel().catch(() => { });
+		释放写入器();
+		try { remoteConnWrapper.socket?.close() } catch (e) { }
+	};
+	const { readable, bridge } = 创建有界下行流(关闭连接);
+	const grpcBridge = {
+		get readyState() { return bridge.readyState; },
+		监听关闭: callback => bridge.监听关闭(callback),
+		send(data) { return bridge.send(编码GRPC帧(data)); },
+		close() { bridge.close(); },
+	};
+	const 获取写入器 = () => {
+		const socket = remoteConnWrapper.socket;
+		if (!socket || 已清理) return null;
+		if (socket !== 当前写入Socket) {
+			释放写入器();
+			当前写入Socket = socket;
+			远端写入器 = socket.writable.getWriter();
+		}
+		return 远端写入器;
+	};
+	const 上行写入队列 = 创建上行写入队列({
+		获取写入器, 释放写入器,
+		重试连接: async () => {
+			if (已清理 || typeof remoteConnWrapper.retryConnect !== 'function') throw new Error('retry unavailable');
+			await remoteConnWrapper.retryConnect();
+		},
+		关闭连接: () => grpcBridge.close(), 名称: 'gRPC上行',
 	});
-
-	const 下行缓存上限 = 下行Grain包字节;
-	const 下行刷新间隔 = Math.max(下行Grain静默毫秒, 1);
-
-	return new Response(new ReadableStream({
-		async start(controller) {
-			let 已关闭 = false;
-			let 发送队列 = [];
-			let 队列字节数 = 0;
-			let 刷新定时器 = null;
-			let 刷新Microtask已排队 = false;
-			const grpcBridge = {
-				readyState: WebSocket.OPEN,
-				send(data) {
-					if (已关闭) return;
-					const chunk = data instanceof Uint8Array ? data : new Uint8Array(data);
-					const lenBytes数组 = [];
-					let remaining = chunk.byteLength >>> 0;
-					while (remaining > 127) {
-						lenBytes数组.push((remaining & 0x7f) | 0x80);
-						remaining >>>= 7;
-					}
-					lenBytes数组.push(remaining);
-					const lenBytes = new Uint8Array(lenBytes数组);
-					const protobufLen = 1 + lenBytes.length + chunk.byteLength;
-					const frame = new Uint8Array(5 + protobufLen);
-					frame[0] = 0;
-					frame[1] = (protobufLen >>> 24) & 0xff;
-					frame[2] = (protobufLen >>> 16) & 0xff;
-					frame[3] = (protobufLen >>> 8) & 0xff;
-					frame[4] = protobufLen & 0xff;
-					frame[5] = 0x0a;
-					frame.set(lenBytes, 6);
-					frame.set(chunk, 6 + lenBytes.length);
-					发送队列.push(frame);
-					队列字节数 += frame.byteLength;
-					安排刷新发送队列();
-				},
-				close() {
-					if (this.readyState === WebSocket.CLOSED) return;
-					刷新发送队列(true);
-					已关闭 = true;
-					this.readyState = WebSocket.CLOSED;
-					try { controller.close() } catch (e) { }
-				}
-			};
-
-			const 刷新发送队列 = (force = false) => {
-				刷新Microtask已排队 = false;
-				if (刷新定时器) {
-					clearTimeout(刷新定时器);
-					刷新定时器 = null;
-				}
-				if ((!force && 已关闭) || 队列字节数 === 0) return;
-				const out = new Uint8Array(队列字节数);
-				let offset = 0;
-				for (const item of 发送队列) {
-					out.set(item, offset);
-					offset += item.byteLength;
-				}
-				发送队列 = [];
-				队列字节数 = 0;
-				try {
-					controller.enqueue(out);
-				} catch (e) {
-					已关闭 = true;
-					grpcBridge.readyState = WebSocket.CLOSED;
-				}
-			};
-
-			const 安排刷新发送队列 = () => {
-				if (队列字节数 >= 下行缓存上限) {
-					刷新发送队列();
+	// 保活不向已背压的流继续添加消息。
+	timer = setInterval(() => {
+		if (bridge.可发送) grpcBridge.send(new Uint8Array(0)).catch(() => grpcBridge.close());
+	}, 请求连接设置.连接保活间隔毫秒);
+	void (async () => {
+		try {
+			await 转发GRPC帧({ read: () => {
+				if (已鉴权) return reader.read();
+				if (Date.now() >= 首包截止时间) throw new Error('gRPC header timeout');
+				return withTimeout(reader.read(), Math.max(1, 首包截止时间 - Date.now()), 'gRPC header timeout');
+			} }, async payload => {
+				if (已清理) throw new Error('gRPC closed');
+				if (!payload.byteLength) return;
+				if (isDnsQuery) return forwardataudp(payload, grpcBridge, null, request);
+				if (remoteConnWrapper.socket) {
+					if (!(await 上行写入队列.写入并等待(payload))) throw new Error('Remote socket is not ready');
 					return;
 				}
-				if (刷新Microtask已排队 || 刷新定时器) return;
-				刷新Microtask已排队 = true;
-				queueMicrotask(() => {
-					刷新Microtask已排队 = false;
-					if (已关闭 || 队列字节数 === 0 || 刷新定时器) return;
-					刷新定时器 = setTimeout(刷新发送队列, 下行刷新间隔);
-				});
-			};
-
-			try {
-				GRPC保活定时器 = setInterval(() => {
-					if (已关闭) return;
-					try { grpcBridge.send(new Uint8Array(0)); } catch (e) { }
-				}, 请求连接设置.连接保活间隔毫秒);
-			} catch (e) { }
-
-			const 关闭连接 = () => {
-				if (已关闭) return;
-				GRPC上行写入队列?.清空();
-				刷新发送队列(true);
-				已关闭 = true;
-				grpcBridge.readyState = WebSocket.CLOSED;
-				if (刷新定时器) clearTimeout(刷新定时器);
-				if (GRPC保活定时器) { try { clearInterval(GRPC保活定时器); } catch (e) { } GRPC保活定时器 = null; }
-				if (远端写入器) {
-					try { 远端写入器.releaseLock() } catch (e) { }
-					远端写入器 = null;
-				}
-				当前写入Socket = null;
-				try { reader.releaseLock() } catch (e) { }
-				try { remoteConnWrapper.socket?.close() } catch (e) { }
-				try { controller.close() } catch (e) { }
-			};
-
-			const 释放远端写入器 = () => {
-				if (远端写入器) {
-					try { 远端写入器.releaseLock() } catch (e) { }
-					远端写入器 = null;
-				}
-				当前写入Socket = null;
-			};
-
-			const 上行写入队列 = GRPC上行写入队列 = 创建上行写入队列({
-				获取写入器: () => {
-					const socket = remoteConnWrapper.socket;
-					if (!socket) return null;
-					if (socket !== 当前写入Socket) {
-						释放远端写入器();
-						当前写入Socket = socket;
-						远端写入器 = socket.writable.getWriter();
-					}
-					return 远端写入器;
-				},
-				释放写入器: 释放远端写入器,
-				重试连接: async () => {
-					if (typeof remoteConnWrapper.retryConnect !== 'function') throw new Error('retry unavailable');
-					await remoteConnWrapper.retryConnect();
-				},
-				关闭连接,
-				名称: 'gRPC上行'
+				const parsed = 解析魏烈思请求(payload, yourUUID);
+				if (parsed.hasError) throw new Error(parsed.message);
+				已鉴权 = true;
+				const { port, hostname, version, isUDP, rawClientData } = parsed;
+				if (isSpeedTestSite(hostname)) throw new Error('Speedtest site is blocked');
+				if (isUDP && port !== 53) throw new Error('UDP is not supported');
+				isDnsQuery = isUDP;
+				await grpcBridge.send(new Uint8Array([version, 0]));
+				if (isDnsQuery) await forwardataudp(rawClientData, grpcBridge, null, request);
+				else await forwardataTCP(hostname, port, rawClientData, grpcBridge, null, remoteConnWrapper, yourUUID, request, 反代上下文, 'grpc');
 			});
-
-			const 写入远端 = async (payload, allowRetry = true) => {
-				return 上行写入队列.写入并等待(payload, allowRetry);
-			};
-
-			try {
-				let pending = new Uint8Array(0);
-				while (true) {
-					const { done, value } = await reader.read();
-					if (done) break;
-					if (!value || value.byteLength === 0) continue;
-					const 当前块 = value instanceof Uint8Array ? value : new Uint8Array(value);
-					const merged = new Uint8Array(pending.length + 当前块.length);
-					merged.set(pending, 0);
-					merged.set(当前块, pending.length);
-					pending = merged;
-					while (pending.byteLength >= 5) {
-						const grpcLen = ((pending[1] << 24) >>> 0) | (pending[2] << 16) | (pending[3] << 8) | pending[4];
-						const frameSize = 5 + grpcLen;
-						if (pending.byteLength < frameSize) break;
-						const grpcPayload = pending.subarray(5, frameSize);
-						pending = pending.slice(frameSize);
-						if (!grpcPayload.byteLength) continue;
-						let payload = grpcPayload;
-						if (payload.byteLength >= 2 && payload[0] === 0x0a) {
-							let shift = 0;
-							let offset = 1;
-							let varint有效 = false;
-							while (offset < payload.length) {
-								const current = payload[offset++];
-								if ((current & 0x80) === 0) {
-									varint有效 = true;
-									break;
-								}
-								shift += 7;
-								if (shift > 35) break;
-							}
-							if (varint有效) payload = payload.subarray(offset);
-						}
-						if (!payload.byteLength) continue;
-						if (isDnsQuery) {
-							await forwardataudp(payload, grpcBridge, null, request);
-							continue;
-						}
-						if (remoteConnWrapper.socket) {
-							if (!(await 写入远端(payload))) throw new Error('Remote socket is not ready');
-						} else {
-							const 首包bytes = 数据转Uint8Array(payload);
-							const 解析结果 = 解析魏烈思请求(首包bytes, yourUUID);
-							if (解析结果?.hasError) throw new Error(解析结果.message || 'Invalid 魏烈思 request');
-							const { port, hostname, version, isUDP, rawClientData } = 解析结果;
-							log(`[gRPC] 魏烈思首包: ${hostname}:${port} | UDP: ${isUDP ? '是' : '否'}`);
-							if (isSpeedTestSite(hostname)) throw new Error('Speedtest site is blocked');
-							if (isUDP) {
-								if (port !== 53) throw new Error('UDP is not supported');
-								isDnsQuery = true;
-							}
-							const respHeader = new Uint8Array([version, 0]);
-							grpcBridge.send(respHeader);
-							if (isDnsQuery) await forwardataudp(rawClientData, grpcBridge, null, request);
-							else await forwardataTCP(hostname, port, rawClientData, grpcBridge, null, remoteConnWrapper, yourUUID, request, 反代上下文, 'grpc');
-						}
-					}
-					刷新发送队列();
-				}
-				await 上行写入队列.等待空();
-			} catch (err) {
-				log(`[gRPC转发] 处理失败: ${err?.message || err}`);
-			} finally {
-				关闭连接();
-			}
-		},
-		cancel() {
-			GRPC上行写入队列?.清空();
-			if (GRPC保活定时器) { try { clearInterval(GRPC保活定时器); } catch (e) { } GRPC保活定时器 = null; }
-			try { remoteConnWrapper.socket?.close() } catch (e) { }
+			await 上行写入队列.等待空();
+			const writer = 获取写入器();
+			if (writer) await writer.close();
+			else grpcBridge.close();
+		} catch (error) {
+			log(`[gRPC转发] 处理失败: ${error?.message || error}`);
+			grpcBridge.close();
+		} finally {
+			释放写入器();
 			try { reader.releaseLock() } catch (e) { }
 		}
-	}), { status: 200, headers: grpcHeaders });
+	})();
+	return new Response(readable, { status: 200, headers: {
+		'Content-Type': 'application/grpc', 'grpc-status': '0', 'X-Accel-Buffering': 'no', 'Cache-Control': 'no-store',
+	} });
 }
 
 function 是有效WS早期数据(bytes, token) {
@@ -1194,6 +1161,7 @@ async function 处理WS请求(request, yourUUID, url, 反代上下文 = {}) {
 		}
 		上行写入队列.清空();
 		释放远端写入器();
+		try { remoteConnWrapper.socket?.close() } catch (e) { }
 		closeSocketQuietly(serverSock);
 	};
 
@@ -1228,7 +1196,10 @@ async function 处理WS请求(request, yourUUID, url, 反代上下文 = {}) {
 		追加WS显式传输任务(async () => {
 			if (WS显式传输失败) return;
 			await 上行写入队列.等待空();
-			释放远端写入器();
+			try { if (远端写入器) await 远端写入器.close(); } finally {
+				释放远端写入器();
+				try { remoteConnWrapper.socket?.close() } catch (e) { }
+			}
 		});
 	};
 
@@ -1573,6 +1544,10 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 				const 所有反代数组 = await 解析地址端口(ctx反代IP, host, yourUUID);
 				newSocket = await connectProxyIP(`${特征码字典[0]}.tp1.${特征码字典[2]}.xyz`, 1, 本次首包数据, 所有反代数组, ctx反代兜底);
 			}
+			if (ws.readyState !== WebSocket.OPEN) {
+				try { newSocket.close() } catch (e) { }
+				throw new Error('client closed during connect');
+			}
 			if (本次发送首包) 已通过代理发送首包 = true;
 			remoteConnWrapper.socket = newSocket;
 			connectStreams(newSocket, ws, respHeader, null, ctx代理类型 || 'direct', 记录断流诊断, 入站传输);
@@ -1609,6 +1584,10 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 		try {
 			log(`[TCP转发] 尝试直连到: ${host}:${portNum}`);
 			const initialSocket = await connectDirect(host, portNum, rawData, true);
+			if (ws.readyState !== WebSocket.OPEN) {
+				try { initialSocket.close() } catch (e) { }
+				throw new Error('client closed during connect');
+			}
 			remoteConnWrapper.socket = initialSocket;
 			connectStreams(initialSocket, ws, respHeader, async () => {
 				if (remoteConnWrapper.socket !== initialSocket) return;
@@ -1616,6 +1595,7 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 				}, 'direct', 记录断流诊断, 入站传输);
 		} catch (err) {
 			log(`[TCP转发] 直连 ${host}:${portNum} 失败: ${err.message}`);
+			if (ws.readyState !== WebSocket.OPEN) throw err;
 			if (err instanceof Error && err.name === '预加载解析为空') {
 				closeSocketQuietly(ws);
 				throw err;
@@ -1629,39 +1609,55 @@ async function forwardataudp(udpChunk, webSocket, respHeader, request, 响应封
 	const 请求数据 = 数据转Uint8Array(udpChunk);
 	const 请求字节数 = 请求数据.byteLength;
 	log(`[UDP转发] 收到 DNS 请求: ${请求字节数}B -> 8.8.4.4:53`);
+	if (请求字节数 > 64 * 1024 || webSocket.readyState !== WebSocket.OPEN) return;
+	let tcpSocket = null, writer = null, 移除关闭监听 = null;
+	const abortController = new AbortController();
+	const close = () => { abortController.abort(); try { tcpSocket?.close() } catch (e) { } };
 	try {
 		const TCP连接 = 创建请求TCP连接器(request);
-		const tcpSocket = TCP连接({ hostname: '8.8.4.4', port: 53 });
+		tcpSocket = TCP连接({ hostname: '8.8.4.4', port: 53 });
 		let 魏烈思Header = respHeader;
-		const writer = tcpSocket.writable.getWriter();
-		await writer.write(请求数据);
-		log(`[UDP转发] DNS 请求已写入上游: ${请求字节数}B`);
-		writer.releaseLock();
-		await tcpSocket.readable.pipeTo(new WritableStream({
-			async write(chunk) {
-				const 原始响应 = 数据转Uint8Array(chunk);
-				log(`[UDP转发] 收到 DNS 响应: ${原始响应.byteLength}B`);
-				const 封装结果 = 响应封装器 ? await 响应封装器(原始响应) : 原始响应;
-				const 发送片段列表 = Array.isArray(封装结果) ? 封装结果 : [封装结果];
-				if (!发送片段列表.length) return;
-				if (webSocket.readyState !== WebSocket.OPEN) return;
-				for (const fragment of 发送片段列表) {
-					const 转发响应 = 数据转Uint8Array(fragment);
-					if (!转发响应.byteLength) continue;
-					if (魏烈思Header) {
-						const response = new Uint8Array(魏烈思Header.length + 转发响应.byteLength);
-						response.set(魏烈思Header, 0);
-						response.set(转发响应, 魏烈思Header.length);
-						await WebSocket发送并等待(webSocket, response.buffer);
-						魏烈思Header = null;
-					} else {
-						await WebSocket发送并等待(webSocket, 转发响应);
+		writer = tcpSocket.writable.getWriter();
+		if (webSocket.监听关闭) 移除关闭监听 = webSocket.监听关闭(close);
+		else if (webSocket.addEventListener) {
+			webSocket.addEventListener('close', close, { once: true });
+			移除关闭监听 = () => webSocket.removeEventListener?.('close', close);
+		}
+		const timer = setTimeout(close, 10000);
+		try {
+			await writer.write(请求数据);
+			log(`[UDP转发] DNS 请求已写入上游: ${请求字节数}B`);
+			writer.releaseLock();
+			await tcpSocket.readable.pipeTo(new WritableStream({
+				async write(chunk) {
+					const 原始响应 = 数据转Uint8Array(chunk);
+					log(`[UDP转发] 收到 DNS 响应: ${原始响应.byteLength}B`);
+					const 封装结果 = 响应封装器 ? await 响应封装器(原始响应) : 原始响应;
+					const 发送片段列表 = Array.isArray(封装结果) ? 封装结果 : [封装结果];
+					if (!发送片段列表.length) return;
+					if (webSocket.readyState !== WebSocket.OPEN) return;
+					for (const fragment of 发送片段列表) {
+						const 转发响应 = 数据转Uint8Array(fragment);
+						if (!转发响应.byteLength) continue;
+						if (魏烈思Header) {
+							const response = new Uint8Array(魏烈思Header.length + 转发响应.byteLength);
+							response.set(魏烈思Header, 0);
+							response.set(转发响应, 魏烈思Header.length);
+							await WebSocket发送并等待(webSocket, response.buffer);
+							魏烈思Header = null;
+						} else {
+							await WebSocket发送并等待(webSocket, 转发响应);
+						}
 					}
-				}
-			},
-		}));
+				},
+			}), { signal: abortController.signal });
+		} finally { clearTimeout(timer); }
 	} catch (error) {
 		log(`[UDP转发] DNS 转发失败: ${error?.message || error}`);
+	} finally {
+		移除关闭监听?.();
+		try { writer?.releaseLock() } catch (e) { }
+		close();
 	}
 }
 
@@ -2528,34 +2524,38 @@ async function httpsConnect(targetHost, targetPort, initialData, TCP连接, pars
 			resolveClosed = resolve;
 			rejectClosed = reject;
 		});
+		let socketClosed = false;
 		const close = () => {
+			if (socketClosed) return;
+			socketClosed = true;
 			try { tlsSocket.close() } catch (e) { }
 			settleClosed(resolveClosed);
 		};
+		let pendingData = bufferedData, readClosed = false;
 		const readable = new ReadableStream({
-			async start(controller) {
+			async pull(controller) {
+				if (readClosed) return;
 				try {
-					if (有效数据长度(bufferedData) > 0) controller.enqueue(bufferedData);
-					while (true) {
-						const data = await tlsSocket.read();
-						if (!data) break;
-						if (data.byteLength > 0) {
-							hasData = true;
-							controller.enqueue(data);
-						}
+					const data = pendingData || await tlsSocket.read();
+					pendingData = null;
+					if (!data) {
+						readClosed = true;
+						controller.close();
+						close();
+					} else if (data.byteLength) {
+						hasData = true;
+						controller.enqueue(data);
 					}
-					try { controller.close() } catch (e) { }
-					settleClosed(resolveClosed);
 				} catch (error) {
+					readClosed = true;
 					诊断回调({ stage: 'read', transport: 'https', hasData, error, closeReason: 'read-failed' });
 					try { controller.error(error) } catch (e) { }
 					settleClosed(rejectClosed, error);
+					close();
 				}
 			},
-			cancel() {
-				close();
-			}
-		});
+			cancel() { readClosed = true; close(); }
+		}, { highWaterMark: 0 });
 		const writable = new WritableStream({
 			async write(chunk) {
 				try {
@@ -2798,6 +2798,7 @@ class TlsRecordParser {
 	constructor() { this.buffer = new Uint8Array(0) }
 	feed(chunk) {
 		const bytes = 数据转Uint8Array(chunk);
+		if (this.buffer.length + bytes.length > 4 * 1024 * 1024) throw new Error('TLS record buffer too large');
 		this.buffer = this.buffer.length ? concatBytes(this.buffer, bytes) : bytes
 	}
 	next() {
@@ -2805,6 +2806,7 @@ class TlsRecordParser {
 		const contentType = this.buffer[0],
 			version = readUint16(this.buffer, 1),
 			length = readUint16(this.buffer, 3);
+		if (length > TLS_MAX_PLAINTEXT_FRAGMENT + 2048) throw new Error('TLS record too large');
 		if (this.buffer.length < 5 + length) return null;
 		const fragment = this.buffer.subarray(5, 5 + length);
 		return this.buffer = this.buffer.subarray(5 + length), { type: contentType, version, length, fragment }
@@ -2814,12 +2816,14 @@ class TlsHandshakeParser {
 	constructor() { this.buffer = new Uint8Array(0) }
 	feed(chunk) {
 		const bytes = 数据转Uint8Array(chunk);
+		if (this.buffer.length + bytes.length > 1024 * 1024) throw new Error('TLS handshake buffer too large');
 		this.buffer = this.buffer.length ? concatBytes(this.buffer, bytes) : bytes
 	}
 	next() {
 		if (this.buffer.length < 4) return null;
 		const handshakeType = this.buffer[0],
 			length = readUint24(this.buffer, 1);
+		if (length > 1024 * 1024 - 4) throw new Error('TLS handshake too large');
 		if (this.buffer.length < 4 + length) return null;
 		const body = this.buffer.subarray(4, 4 + length),
 			raw = this.buffer.subarray(0, 4 + length);
@@ -2948,10 +2952,17 @@ class TlsClient {
 		this.alpnProtocols = Array.isArray(options.alpn) ? options.alpn : options.alpn ? [options.alpn] : null, this.allowChacha = options.allowChacha !== false, this.timeout = options.timeout ?? 3e4, this.clientRandom = randomBytes(32), this.serverRandom = null, this.handshakeChunks = [], this.handshakeComplete = !1, this.negotiatedAlpn = null, this.cipherSuite = null, this.cipherConfig = null, this.isTls13 = !1, this.masterSecret = null, this.handshakeSecret = null, this.clientWriteKey = null, this.serverWriteKey = null, this.clientWriteIv = null, this.serverWriteIv = null, this.clientHandshakeKey = null, this.serverHandshakeKey = null, this.clientHandshakeIv = null, this.serverHandshakeIv = null, this.clientAppKey = null, this.serverAppKey = null, this.clientAppIv = null, this.serverAppIv = null, this.clientWriteCryptoKey = null, this.serverWriteCryptoKey = null, this.clientHandshakeCryptoKey = null, this.serverHandshakeCryptoKey = null, this.clientAppCryptoKey = null, this.serverAppCryptoKey = null, this.clientSeqNum = 0n, this.serverSeqNum = 0n, this.recordParser = new TlsRecordParser, this.handshakeParser = new TlsHandshakeParser, this.keyPairs = new Map, this.ecdhKeyPair = null, this.sawCert = !1
 		this.clientAppTrafficSecret = null, this.serverAppTrafficSecret = null, this.writeQueue = Promise.resolve(), this.keyUpdateWriteGate = null, this.writeError = null
 	}
-	recordHandshake(chunk) { this.handshakeChunks.push(chunk) }
+	recordHandshake(chunk) {
+		this.handshakeBytes = (this.handshakeBytes || 0) + chunk.byteLength;
+		if (this.handshakeBytes > 1024 * 1024) throw new Error('TLS handshake transcript too large');
+		this.handshakeChunks.push(chunk);
+	}
 	transcript() { return 1 === this.handshakeChunks.length ? this.handshakeChunks[0] : concatBytes(...this.handshakeChunks) }
 	getCipherConfig(cipherSuite) { return CIPHER_SUITES_BY_ID.get(cipherSuite) || null }
-	async readChunk(reader) { return this.timeout ? Promise.race([reader.read(), new Promise(((resolve, reject) => setTimeout((() => reject(new Error("TLS read timeout"))), this.timeout)))]) : reader.read() }
+	async readChunk(reader) {
+		const remaining = this.handshakeComplete ? this.timeout : Math.max(1, (this.handshakeDeadline || Date.now() + (this.timeout || 30000)) - Date.now());
+		return remaining ? withTimeout(reader.read(), remaining, "TLS read timeout") : reader.read();
+	}
 	async readRecordsUntil(reader, predicate, closedError) {
 		for (; ;) {
 			let record;
@@ -2979,6 +2990,7 @@ class TlsClient {
 	}
 	async acceptCertificate(certificate) { if (!certificate?.length) throw new Error("Empty certificate"); this.sawCert = !0 }
 	async handshake() {
+		this.handshakeDeadline = Date.now() + (this.timeout || 30000);
 		const [p256Share, x25519Share] = await Promise.all([generateKeyShare("P-256"), generateKeyShare("X25519")]);
 		this.keyPairs = new Map([[23, p256Share], [29, x25519Share]]), this.ecdhKeyPair = p256Share.keyPair;
 		const reader = this.socket.readable.getReader(),
@@ -3273,13 +3285,11 @@ class TlsClient {
 	async writeApplicationData(plaintext) {
 		const writer = this.socket.writable.getWriter();
 		try {
-			const records = [];
 			for (let offset = 0; offset < plaintext.byteLength; offset += TLS_MAX_PLAINTEXT_FRAGMENT) {
 				const chunk = plaintext.subarray(offset, Math.min(offset + TLS_MAX_PLAINTEXT_FRAGMENT, plaintext.byteLength));
 				const encrypted = this.isTls13 ? await this.encryptTls13(chunk) : await this.encryptTls12(chunk, CONTENT_TYPE_APPLICATION_DATA);
-				records.push(buildTlsRecord(CONTENT_TYPE_APPLICATION_DATA, encrypted));
+				await writer.write(buildTlsRecord(CONTENT_TYPE_APPLICATION_DATA, encrypted));
 			}
-			await writer.write(records.length === 1 ? records[0] : concatBytes(...records))
 		} finally {
 			writer.releaseLock()
 		}
@@ -3653,6 +3663,8 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 		settle(value);
 	};
 	const close = () => {
+		if (socketClosed) return;
+		socketClosed = true;
 		try { reader?.cancel?.().catch?.(() => { }) } catch (e) { }
 		try { reader?.releaseLock?.() } catch (e) { }
 		try { writer?.close?.().catch?.(() => { }) } catch (e) { }
@@ -3661,10 +3673,15 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 		settleClosed(resolveClosed);
 	};
 
+	const handshakeDeadline = Date.now() + CONNECT_TIMEOUT_MS;
+	let socketClosed = false;
+	let handshakeComplete = false, httpHeaderBytes = 0;
 	const readSocketChunk = async () => {
-		const { value, done } = await reader.read();
+		const { value, done } = await withTimeout(reader.read(), handshakeComplete ? 60000 : Math.max(1, handshakeDeadline - Date.now()), 'SSTP read timeout');
 		if (done || !value) throw new Error('SSTP socket closed');
-		return 数据转Uint8Array(value);
+		const bytes = 数据转Uint8Array(value);
+		if (bufferedBytes.byteLength + bytes.byteLength > 1024 * 1024) throw new Error('SSTP buffer too large');
+		return bytes;
 	};
 	const readBytes = async length => {
 		while (bufferedBytes.byteLength < length) {
@@ -3679,15 +3696,19 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 		for (; ;) {
 			const lineEnd = bufferedBytes.indexOf(10);
 			if (lineEnd >= 0) {
+				httpHeaderBytes += lineEnd + 1;
+				if (httpHeaderBytes > 8192) throw new Error('SSTP HTTP headers too large');
 				const line = textDecoder.decode(bufferedBytes.subarray(0, lineEnd));
 				bufferedBytes = bufferedBytes.subarray(lineEnd + 1);
 				return line.replace(/\r$/, '');
 			}
+			if (bufferedBytes.byteLength > 8192) throw new Error('SSTP HTTP line too large');
 			const chunk = await readSocketChunk();
 			bufferedBytes = bufferedBytes.byteLength ? 拼接字节数据(bufferedBytes, chunk) : chunk;
 		}
 	};
 	const readPacket = async (timeoutMs = CONNECT_TIMEOUT_MS) => {
+		if (!handshakeComplete && Date.now() >= handshakeDeadline) throw new Error('SSTP handshake timeout');
 		const header = await withTimeout(readBytes(4), timeoutMs, 'SSTP read timeout');
 		const length = readSstpUint16(header, 2) & 0x0fff;
 		if (length < 4) throw new Error('Invalid SSTP packet length');
@@ -3743,7 +3764,7 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 		const serverHost = stripIPv6Brackets(proxy.hostname);
 		const serverPort = proxy.port;
 		socket = TCP连接({ hostname: serverHost, port: serverPort }, { secureTransport: 'on', allowHalfOpen: false });
-		await withTimeout(socket.opened, CONNECT_TIMEOUT_MS, 'SSTP server connection timed out');
+		await withTimeout(socket.opened, Math.max(1, handshakeDeadline - Date.now()), 'SSTP server connection timed out');
 		reader = socket.readable.getReader();
 		writer = socket.writable.getWriter();
 
@@ -3775,11 +3796,11 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 			buildSstpDataPacket(buildPppConfigurePacket(0xc021, 1, pppIdentifier++, [
 				{ type: 1, data: maximumReceiveUnit }
 			]))
-		)), CONNECT_TIMEOUT_MS, 'SSTP HTTP handshake request timed out');
+		)), Math.max(1, handshakeDeadline - Date.now()), 'SSTP HTTP handshake request timed out');
 
-		const statusLine = await withTimeout(readHttpLine(), CONNECT_TIMEOUT_MS, 'SSTP HTTP handshake timed out');
+		const statusLine = await withTimeout(readHttpLine(), Math.max(1, handshakeDeadline - Date.now()), 'SSTP HTTP handshake timed out');
 		for (; ;) {
-			const line = await withTimeout(readHttpLine(), CONNECT_TIMEOUT_MS, 'SSTP HTTP header read timed out');
+			const line = await withTimeout(readHttpLine(), Math.max(1, handshakeDeadline - Date.now()), 'SSTP HTTP header read timed out');
 			if (line === '') break;
 		}
 		if (!/HTTP\/\d(?:\.\d)?\s+2\d\d/i.test(statusLine)) throw new Error(`SSTP HTTP handshake failed: ${statusLine || 'invalid status'}`);
@@ -3802,14 +3823,14 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 			frame.set(username, 7);
 			frame[7 + username.byteLength] = password.byteLength;
 			frame.set(password, 8 + username.byteLength);
-			await withTimeout(writer.write(buildSstpDataPacket(frame)), CONNECT_TIMEOUT_MS, 'SSTP PAP authentication request timed out');
+			await withTimeout(writer.write(buildSstpDataPacket(frame)), Math.max(1, handshakeDeadline - Date.now()), 'SSTP PAP authentication request timed out');
 			papSent = true;
 		};
 		const startIpcpIfReady = async () => {
 			if (!localLcpAcked || !peerLcpAcked || ipcpStarted || (papRequired && !papDone)) return;
 			await withTimeout(writer.write(buildSstpDataPacket(buildPppConfigurePacket(0x8021, 1, pppIdentifier++, [
 				{ type: 3, data: new Uint8Array(4) }
-			]))), CONNECT_TIMEOUT_MS, 'SSTP IPCP request timed out');
+			]))), Math.max(1, handshakeDeadline - Date.now()), 'SSTP IPCP request timed out');
 			ipcpStarted = true;
 		};
 
@@ -3829,7 +3850,7 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 					}
 					const ack = new Uint8Array(ppp.rawPacket);
 					ack[2] = 2;
-					await withTimeout(writer.write(buildSstpDataPacket(ack)), CONNECT_TIMEOUT_MS, 'SSTP LCP Configure-Ack timed out');
+					await withTimeout(writer.write(buildSstpDataPacket(ack)), Math.max(1, handshakeDeadline - Date.now()), 'SSTP LCP Configure-Ack timed out');
 					peerLcpAcked = true;
 					await sendPapIfReady();
 					await startIpcpIfReady();
@@ -3853,7 +3874,7 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 				if (ppp.code === 1) {
 					const ack = new Uint8Array(ppp.rawPacket);
 					ack[2] = 2;
-					await withTimeout(writer.write(buildSstpDataPacket(ack)), CONNECT_TIMEOUT_MS, 'SSTP IPCP Configure-Ack timed out');
+					await withTimeout(writer.write(buildSstpDataPacket(ack)), Math.max(1, handshakeDeadline - Date.now()), 'SSTP IPCP Configure-Ack timed out');
 					await startIpcpIfReady();
 				} else if (ppp.code === 3) {
 					const addressOption = parsePppOptions(ppp.payload).find(option => option.type === 3);
@@ -3861,7 +3882,7 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 						sourceIp = [...addressOption.data].join('.');
 						await withTimeout(writer.write(buildSstpDataPacket(buildPppConfigurePacket(0x8021, 1, pppIdentifier++, [
 							{ type: 3, data: addressOption.data }
-						]))), CONNECT_TIMEOUT_MS, 'SSTP IPCP address request timed out');
+						]))), Math.max(1, handshakeDeadline - Date.now()), 'SSTP IPCP address request timed out');
 						ipcpStarted = true;
 					}
 				} else if (ppp.code === 2) {
@@ -3936,7 +3957,7 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 			};
 		};
 
-		await withTimeout(writer.write(buildTcpFrame(0x02)), CONNECT_TIMEOUT_MS, 'SSTP TCP SYN write timed out');
+		await withTimeout(writer.write(buildTcpFrame(0x02)), Math.max(1, handshakeDeadline - Date.now()), 'SSTP TCP SYN write timed out');
 		sequenceNumber = (sequenceNumber + 1) >>> 0;
 		let tcpReady = false;
 		for (let attempt = 0; attempt < 30; attempt++) {
@@ -3947,75 +3968,49 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 			const tcp = matchIncomingIpPacket(ppp.ipPacket);
 			if (!tcp || (tcp.flags & 0x12) !== 0x12) continue;
 			acknowledgementNumber = (tcp.sequence + 1) >>> 0;
-			await withTimeout(writer.write(buildTcpFrame(0x10)), CONNECT_TIMEOUT_MS, 'SSTP TCP ACK write timed out');
+			await withTimeout(writer.write(buildTcpFrame(0x10)), Math.max(1, handshakeDeadline - Date.now()), 'SSTP TCP ACK write timed out');
 			tcpReady = true;
 			break;
 		}
 		if (!tcpReady) throw new Error('TCP handshake through SSTP timed out');
 
-		/** @type {ReadableStreamDefaultController<Uint8Array> | null} */
-		let streamController = null;
+		handshakeComplete = true;
 		const readable = new ReadableStream({
-			start(controller) {
-				streamController = controller;
-			},
-			cancel() {
-				close();
-			}
-		});
-
-		(async () => {
-			try {
-				let pendingChunks = [], pendingLength = 0;
-				const flush = () => {
-					if (!pendingLength) return;
-					if (!streamController) throw new Error('SSTP readable stream is not ready');
-					streamController.enqueue(pendingChunks.length === 1 ? pendingChunks[0] : 拼接字节数据(...pendingChunks));
-					pendingChunks = [];
-					pendingLength = 0;
-					writer.write(buildTcpFrame(0x10)).catch(() => { });
-				};
-
-				for (; ;) {
-					const packet = await readPacket(60000);
-					if (packet.isControl) continue;
-					const ppp = parsePPPFrame(packet.body);
-					if (!ppp || ppp.protocol !== 0x0021) continue;
-					const incoming = matchIncomingIpPacket(ppp.ipPacket);
-					if (!incoming) continue;
-
-					if (incoming.payloadOffset < ppp.ipPacket.byteLength) {
+			async pull(controller) {
+				try {
+					for (let skipped = 0; skipped < 1024; skipped++) {
+						const packet = await readPacket(60000);
+						if (packet.isControl) continue;
+						const ppp = parsePPPFrame(packet.body);
+						if (!ppp || ppp.protocol !== 0x0021) continue;
+						const incoming = matchIncomingIpPacket(ppp.ipPacket);
+						if (!incoming) continue;
+						if (incoming.flags & 0x04) throw new Error('SSTP TCP reset');
 						const payload = ppp.ipPacket.subarray(incoming.payloadOffset);
+						if (payload.byteLength) acknowledgementNumber = (incoming.sequence + payload.byteLength) >>> 0;
+						if (incoming.flags & 0x01) {
+							acknowledgementNumber = (acknowledgementNumber + 1) >>> 0;
+							await writer.write(buildTcpFrame(0x11));
+							if (payload.byteLength) controller.enqueue(payload);
+							controller.close();
+							close();
+							return;
+						}
 						if (payload.byteLength) {
-							acknowledgementNumber = (incoming.sequence + payload.byteLength) >>> 0;
-							pendingChunks.push(new Uint8Array(payload));
-							pendingLength += payload.byteLength;
+							await writer.write(buildTcpFrame(0x10));
+							controller.enqueue(payload);
+							return;
 						}
 					}
-
-					if (incoming.flags & 0x01) {
-						flush();
-						acknowledgementNumber = (acknowledgementNumber + 1) >>> 0;
-						writer.write(buildTcpFrame(0x11)).catch(() => { });
-						const controller = streamController;
-						if (controller) {
-							try { controller.close() } catch (e) { }
-						}
-						close();
-						return;
-					}
-
-					if (bufferedBytes.byteLength < 4 || pendingLength >= 32768) flush();
-				}
-			} catch (error) {
-				const controller = streamController;
-				if (controller) {
+					throw new Error('Too many SSTP control packets');
+				} catch (error) {
 					try { controller.error(error) } catch (e) { }
+					settleClosed(rejectClosed, error);
+					close();
 				}
-				settleClosed(rejectClosed, error);
-				try { socket?.close?.() } catch (e) { }
-			}
-		})();
+			},
+			cancel() { close(); }
+		}, { highWaterMark: 0 });
 
 		const writable = new WritableStream({
 			async write(chunk) {
@@ -4026,13 +4021,11 @@ async function sstpConnect(proxy, targetHost, targetPort, TCP连接) {
 					sequenceNumber = (sequenceNumber + bytes.byteLength) >>> 0;
 					return;
 				}
-				const frames = [];
 				for (let offset = 0; offset < bytes.byteLength; offset += SSTP_TCP_MSS) {
 					const segment = bytes.subarray(offset, Math.min(offset + SSTP_TCP_MSS, bytes.byteLength));
-					frames.push(buildTcpFrame(0x18, segment));
+					await writer.write(buildTcpFrame(0x18, segment));
 					sequenceNumber = (sequenceNumber + segment.byteLength) >>> 0;
 				}
-				await writer.write(拼接字节数据(...frames));
 			},
 			close() {
 				return writer.write(buildTcpFrame(0x11)).catch(() => { });
@@ -4619,6 +4612,15 @@ async function Singbox订阅配置文件热补丁(SingBox_原始订阅内容, co
 	}
 }
 
+function 编码有界日志(logs, limit) {
+	const encoder = new TextEncoder();
+	const entries = logs.map(entry => JSON.stringify(entry, null, 2).split('\n').map(line => '  ' + line).join('\n'));
+	const sizes = entries.map(entry => encoder.encode(entry).byteLength + 2);
+	let total = sizes.reduce((sum, size) => sum + size, 2), start = 0;
+	while (total > limit && start < entries.length) total -= sizes[start++];
+	return start === entries.length ? '[]' : '[\n' + entries.slice(start).join(',\n') + '\n]';
+}
+
 async function 请求日志记录(env, request, 访问IP, 请求类型 = "Get_SUB", config_JSON, 是否写入KV日志 = true) {
 	try {
 		const 当前时间 = new Date();
@@ -4663,14 +4665,12 @@ async function 请求日志记录(env, request, 访问IP, 请求类型 = "Get_SU
 					const 三十分钟前时间戳 = 当前时间.getTime() - 30 * 60 * 1000;
 					if (日志数组.some(log => log.TYPE !== "Get_SUB" && log.IP === 访问IP && log.URL === request.url && log.UA === (request.headers.get('User-Agent') || 'Unknown') && log.TIME >= 三十分钟前时间戳)) return;
 					日志数组.push(日志内容);
-					while (JSON.stringify(日志数组, null, 2).length > KV容量限制 * 1024 * 1024 && 日志数组.length > 0) 日志数组.shift();
 				} else {
 					日志数组.push(日志内容);
-					while (JSON.stringify(日志数组, null, 2).length > KV容量限制 * 1024 * 1024 && 日志数组.length > 0) 日志数组.shift();
 				}
 			} catch (e) { 日志数组 = [日志内容] }
 		} else { 日志数组 = [日志内容] }
-		await env.KV.put('log.json', JSON.stringify(日志数组, null, 2));
+		await env.KV.put('log.json', 编码有界日志(日志数组, KV容量限制 * 1024 * 1024));
 	} catch (error) { console.error(`日志记录失败: ${error.message}`) }
 }
 
@@ -5225,8 +5225,11 @@ async function 获取优选订阅生成器数据(优选订阅生成器HOST) {
 
 	const 优选订阅生成器URL = `${格式化HOST}/sub?host=example.com&uuid=00000000-0000-4000-8000-000000000000`;
 
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), 3000);
 	try {
 		const response = await fetch(优选订阅生成器URL, {
+			signal: controller.signal,
 			headers: { 'User-Agent': 'v2rayN/edge' + 'tunnel (https://github.com/' + 特征码字典[1] + '/edge' + 'tunnel)' }
 		});
 
@@ -5235,7 +5238,7 @@ async function 获取优选订阅生成器数据(优选订阅生成器HOST) {
 			return [优选IP, 其他节点LINK];
 		}
 
-		const 优选订阅生成器返回订阅内容 = atob(await response.text());
+		const 优选订阅生成器返回订阅内容 = atob(new TextDecoder().decode(await 读取有界响应字节(response, 1024 * 1024, controller.signal)));
 		const 订阅行列表 = 优选订阅生成器返回订阅内容.includes('\r\n')
 			? 优选订阅生成器返回订阅内容.split('\r\n')
 			: 优选订阅生成器返回订阅内容.split('\n');
@@ -5260,6 +5263,7 @@ async function 获取优选订阅生成器数据(优选订阅生成器HOST) {
 		优选IP.push(`127.0.0.1:1234#${优选订阅生成器HOST}优选订阅生成器异常:${error.message}`);
 	}
 
+	finally { clearTimeout(timeout); controller.abort(); }
 	return [优选IP, 其他节点LINK];
 }
 
@@ -5272,11 +5276,72 @@ function 追加API备注(项目, API备注名) {
 	return 结果;
 }
 
+async function 读取有界响应字节(response, limit = 1024 * 1024, signal = null) {
+	if (!response.body) return new Uint8Array(0);
+	const reader = response.body.getReader(), chunks = [];
+	const abort = () => { reader.cancel(signal.reason).catch(() => { }); };
+	if (signal?.aborted) abort();
+	signal?.addEventListener('abort', abort, { once: true });
+	let bytes = 0;
+	try {
+		if (Number(response.headers.get('content-length')) > limit) throw new Error('Response too large');
+		while (true) {
+			const { done, value } = await reader.read();
+			if (signal?.aborted) throw new Error('Response aborted');
+			if (done) return 拼接字节数据(...chunks);
+			bytes += value.byteLength;
+			if (bytes > limit) throw new Error('Response too large');
+			chunks.push(value);
+		}
+	} finally {
+		signal?.removeEventListener('abort', abort);
+		try { await reader.cancel() } catch (e) { }
+		try { reader.releaseLock() } catch (e) { }
+	}
+}
+
+function 替换响应域名(response, fromHost, toHost) {
+	const headers = new Headers(response.headers);
+	for (const name of ['content-length', 'content-encoding', 'etag', 'content-md5']) headers.delete(name);
+	headers.set('Cache-Control', 'no-store');
+	if (!response.body) return new Response(null, { status: response.status, statusText: response.statusText, headers });
+	const reader = response.body.getReader(), decoder = new TextDecoder(), encoder = new TextEncoder();
+	let tail = '';
+	const readable = new ReadableStream({
+		async pull(controller) {
+			try {
+				while (true) {
+					const { done, value } = await reader.read();
+					const text = tail + decoder.decode(value, { stream: !done });
+					let cut = done ? text.length : Math.max(0, text.length - fromHost.length + 1);
+					const overlap = text.lastIndexOf(fromHost, cut - 1);
+					if (!done && overlap >= 0 && overlap < cut && overlap + fromHost.length > cut) cut = overlap;
+					tail = text.slice(cut);
+					const output = text.slice(0, cut).replaceAll(fromHost, toHost);
+					if (output) controller.enqueue(encoder.encode(output));
+					if (done) { reader.releaseLock(); controller.close(); return; }
+					if (output) return;
+				}
+			} catch (error) {
+				try { await reader.cancel(error) } catch (e) { }
+				try { reader.releaseLock() } catch (e) { }
+				controller.error(error);
+			}
+		},
+		async cancel(reason) {
+			try { await reader.cancel(reason) } finally { reader.releaseLock(); }
+		},
+	}, { highWaterMark: 0 });
+	return new Response(readable, { status: response.status, statusText: response.statusText, headers });
+}
+
 async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) {
 	if (!urls?.length) return [[], [], [], []];
 	const results = new Set(), 反代IP池 = new Set();
 	let 订阅链接响应的明文LINK内容 = '', 需要订阅转换订阅URLs = [];
-	await Promise.allSettled(urls.map(async (url) => {
+	if (urls.length > 32) throw new Error('Too many preferred APIs (maximum 32)');
+	let nextIndex = 0;
+	const 请求单个API = async (url) => {
 		// 检查URL是否包含备注名
 		const hashIndex = url.indexOf('#');
 		const urlWithoutHash = hashIndex > -1 ? url.substring(0, hashIndex) : url;
@@ -5313,14 +5378,13 @@ async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) 
 			return;
 		}
 
+		const controller = new AbortController();
+		const timeoutId = setTimeout(() => controller.abort(), 超时时间);
 		try {
-			const controller = new AbortController();
-			const timeoutId = setTimeout(() => controller.abort(), 超时时间);
 			const response = await fetch(urlWithoutHash, { signal: controller.signal });
-			clearTimeout(timeoutId);
 			let text = '';
 			try {
-				const buffer = await response.arrayBuffer();
+				const buffer = await 读取有界响应字节(response, 1024 * 1024, controller.signal);
 				const contentType = (response.headers.get('content-type') || '').toLowerCase();
 				const charset = contentType.match(/charset=([^\s;]+)/i)?.[1]?.toLowerCase() || '';
 
@@ -5352,7 +5416,7 @@ async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) 
 
 				// 如果所有编码都失败或无效，尝试 response.text()
 				if (!decodeSuccess) {
-					text = await response.text();
+					text = new TextDecoder('utf-8').decode(buffer);
 				}
 
 				// 如果返回的是空或无效数据，返回
@@ -5360,7 +5424,7 @@ async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) 
 					return;
 				}
 			} catch (e) {
-				console.error('Failed to decode response:', e);
+				console.error(`Failed to decode response: ${e?.message || 'unknown error'}`);
 				return;
 			}
 
@@ -5464,6 +5528,13 @@ async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) 
 				}
 			}
 		} catch (e) { }
+		finally { clearTimeout(timeoutId); controller.abort(); }
+	};
+	await Promise.allSettled(Array.from({ length: Math.min(3, urls.length) }, async () => {
+		while (nextIndex < urls.length) {
+			const index = nextIndex++;
+			try { await 请求单个API(urls[index]); } catch (e) { }
+		}
 	}));
 	// 将LINK内容转换为数组并去重
 	const LINK数组 = 订阅链接响应的明文LINK内容.trim() ? [...new Set(订阅链接响应的明文LINK内容.split(/\r?\n/).filter(line => line.trim() !== ''))] : [];

@@ -55,6 +55,24 @@ const cipherSuites = [
 	{ name: 'TLS_CHACHA20_POLY1305_SHA256', hash: 'SHA-256', keyLen: 32, ivLen: 12, chacha: true },
 ];
 
+test('TLS 大块应用数据逐记录等待写入，保持密文序号和明文字节顺序', async () => {
+	const cipher = cipherSuites[0];
+	const secret = new Uint8Array(hashLength(cipher.hash)).fill(0x41);
+	const { socket, writes } = createSocket([]);
+	const client = await createTls13Client(socket, cipher, secret, secret);
+	const input = Uint8Array.from({ length: 70 * 1024 }, (_, index) => index % 251);
+	await client.write(input);
+	assert.equal(writes.length, 5);
+	const plaintext = [];
+	for (let index = 0; index < writes.length; index++) {
+		assert.ok(writes[index].byteLength <= 16 * 1024 + 22);
+		const output = await unprotectTls13(secret, cipher, BigInt(index), writes[index]);
+		assert.equal(output.type, CONTENT_TYPE_APPLICATION_DATA);
+		plaintext.push(output.data);
+	}
+	assert.deepEqual(concatBytes(...plaintext), input);
+});
+
 const hashLength = hash => hash === 'SHA-384' ? 48 : 32;
 
 async function protectTls13(secret, cipher, sequenceNumber, content, innerType) {
