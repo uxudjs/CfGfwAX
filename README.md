@@ -12,6 +12,10 @@
 
 基于 edgetunnel 2.1 二次开发的 Cloudflare Workers/Pages 边缘隧道方案，提供管理后台、订阅生成与链式代理能力。
 
+### 维护方式
+
+本仓库已停止自动同步上游。手动引入变更时，请先核对差异和 [更新日志](CHANGELOG)，再执行 `node --test work-products/tests/*.test.mjs`。跨仓库检查见 [验收说明](AGENTS.md)。
+
 ### 主要功能
 
 - 🛡️ **节点协议** - 仅支持 VLESS 节点协议
@@ -102,6 +106,10 @@ XHTTP 当前固定使用 `stream-one`，整条双向长连接属于同一个 HTT
 
 基於 edgetunnel 2.1 二次開發的 Cloudflare Workers/Pages 邊緣隧道方案，提供管理後台、訂閱產生與鏈式代理能力。
 
+### 維護方式
+
+本倉庫已停止自動同步上游。手動引入變更時，請先核對差異與 [更新紀錄](CHANGELOG)，再執行 `node --test work-products/tests/*.test.mjs`。跨倉庫檢查見 [驗收說明](AGENTS.md)。
+
 ### 主要功能
 
 - 🛡️ **節點協議** - 僅支援 VLESS 節點協議
@@ -191,6 +199,10 @@ XHTTP 目前固定使用 `stream-one`，整條雙向長連線屬於同一個 HTT
 ## 🇺🇸 English
 
 A Cloudflare Workers/Pages edge tunnel solution further developed from edgetunnel 2.1, with an admin panel, subscription generation, and chained proxy support.
+
+### Maintenance
+
+Automatic upstream synchronization has been retired. Before importing upstream changes manually, review the diff and [changelog](CHANGELOG), then run `node --test work-products/tests/*.test.mjs`. See [cross-repository checks](AGENTS.md) for related projects.
 
 ### Features
 
